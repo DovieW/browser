@@ -1,5 +1,6 @@
 """Drive native accelerators on a separate X server using disposable fixtures."""
 import json
+import os
 import subprocess as sp
 import tempfile
 import threading
@@ -17,6 +18,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        if self.path == "/opener":
+            self.wfile.write(b"""<title>Pilot /opener</title>
+              <button autofocus onclick="window.open('/child')">Open</button>
+              <script>document.onvisibilitychange = () => {
+                if (document.hidden) document.title = "Lost focus";
+              }</script>""")
+            return
+        if self.path == "/theme":
+            self.wfile.write(b"""<script>
+            const scheme = matchMedia('(prefers-color-scheme: dark)').matches;
+            document.title = 'Pilot /' + (scheme ? 'dark' : 'light');
+            </script>""")
+            return
         self.wfile.write(f"<title>Pilot {self.path}</title>".encode())
 
 
@@ -68,6 +82,8 @@ with tempfile.TemporaryDirectory(dir=".work") as temp, \
      ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
      open(".work/logs/linux-mods.log", "w") as log:
     root = Path(temp).resolve()
+    os.environ["XDG_CONFIG_HOME"] = str(root / "config")
+    os.environ["GTK_THEME"] = "Adwaita:light"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}"
     ext = root / "fixture"
@@ -77,7 +93,7 @@ with tempfile.TemporaryDirectory(dir=".work") as temp, \
     (ext / "manifest.json").write_text(json.dumps({
         "manifest_version": 3, "name": "Command fixture", "version": "1",
         "permissions": ["nativeMessaging"],
-        "host_permissions": ["http://127.0.0.1/*"],
+        "host_permissions": ["*://127.0.0.1/*"],
         "commands": {name: {"description": name} for name in names},
         "background": {"service_worker": "worker.js"}}))
     (ext / "worker.js").write_text('''
@@ -95,6 +111,16 @@ chrome.commands.onCommand.addListener(c => report(c));
   if ((await send({...policy, version:2})).ok !== false) throw Error();
   if ((await send({...policy, chords:{"Ctrl+X":"test-three"}})).ok !== false)
     throw Error();
+  const dark = {version:1, op:"setDarkOrigins", origins:["SERVER"]};
+  if (!caps.capabilities.includes("darkOrigins") ||
+      !(await send(dark)).ok ||
+      (await send({...dark, origins:["SERVER/path"]})).ok !== false ||
+      (await send({...dark, origins:["https://example.org"]})).ok !== false)
+    throw Error();
+  const openers = {version:1, op:"setBackgroundOpeners", hosts:["127.0.0.1"]};
+  if (!(await send(openers)).ok ||
+      (await send({...openers, hosts:["example.org"]})).ok !== false)
+    throw Error();
   await report("ready");
 })().catch(() => report("failed"));
 '''.replace("SERVER", url))
@@ -108,6 +134,8 @@ chrome.runtime.sendNativeMessage("com.doview.browser",
 '''.replace("SERVER", url))
     mods = [f"--dovie-test-mods={ext}", f"--load-extension={ext},{other}"]
     pages = [url + "/A", url + "/B", url + "/C"]
+    with browser(url + "/theme"):
+        title("light")
     with browser(*pages):
         x("key", "ctrl+1")
         title("A")
@@ -137,3 +165,25 @@ chrome.runtime.sendNativeMessage("com.doview.browser",
         title("A")
         assert "/A" in requests, requests
         print("PASS deferred background restore and activation", flush=True)
+
+    with browser(*mods, url + "/theme"):
+        title("dark")
+        x("key", "ctrl+l")
+        x("type", url.replace("127.0.0.1", "localhost") + "/theme")
+        x("key", "Return")
+        title("light")
+        x("key", "ctrl+l")
+        x("type", url + "/theme")
+        x("key", "Return")
+        title("dark")
+        print("PASS initial dark preference and both navigation directions", flush=True)
+
+    with browser(*mods, url + "/opener"):
+        title("opener")
+        x("key", "Return")
+        wait_for(lambda: "/child" in requests)
+        time.sleep(.4)
+        title("opener")
+        x("key", "ctrl+2")
+        title("child")
+        print("PASS opener stays active while child loads", flush=True)

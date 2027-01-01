@@ -1,6 +1,6 @@
 # Dovie’s Browser
 
-A Chromium fork for Linux and Android. Browser Mods owns all mod settings, rules and defaults. The Linux pilot supplies recent-tab key events, three- and four-modifier shortcuts and deferred background session restore. Ordinary Chrome retains the extension workflow. Android currently builds upstream Chromium.
+A Chromium fork for Linux and Android. Browser Mods owns all mod settings, rules and defaults. The Linux pilot supplies recent-tab key events, three- and four-modifier shortcuts, deferred background session restore, per-site dark preferences and background tabs for selected openers. Ordinary Chrome retains the extension workflow. Android currently builds upstream Chromium.
 
 [Browser Mods standard](docs/browser-mods.md) · [Build measurements](BUILD-TRIAL.md)
 

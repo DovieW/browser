@@ -38,9 +38,9 @@ Use `priority:pilot` for the current experiment, `priority:next` for near-term i
 
 The extension uses Chrome's native messaging permission and calls `chrome.runtime.sendNativeMessage` with host `com.doview.browser`. The fork handles that name in process. No separate executable is required. Only the approved store installation in a regular profile is eligible. A development build can trust an explicitly selected unpacked fixture in a disposable profile. The production installation path still needs release validation.
 
-Send `{"version":1,"op":"capabilities"}`. A supported reply is `{"version":1,"capabilities":["recentTabs","chords","deferBackgroundRestore"]}`. No reply or incompatible version means unavailable.
+Send `{"version":1,"op":"capabilities"}`. A supported reply is `{"version":1,"capabilities":["recentTabs","chords","deferBackgroundRestore","darkOrigins","backgroundOpeners"]}`. No reply or incompatible version means unavailable.
 
-Replace the complete configuration with a message such as
+Replace the complete keyboard and restore configuration with a message such as
 
 ```json
 {
@@ -52,10 +52,27 @@ Replace the complete configuration with a message such as
 }
 ```
 
-Success returns `{"version":1,"ok":true}`. A rejected configuration returns `ok: false` or a channel error. To reset, send both booleans false and an empty map. Keep configuration device-local. Do not include URLs, tab history, credentials or personal identifiers.
+Success returns `{"version":1,"ok":true}`. A rejected configuration returns `ok: false` or a channel error. To reset, send both booleans false and an empty map. Keep configuration device-local. Keep URLs, tab history, credentials and personal identifiers out of this message.
 
 - `recentTabs` maps Ctrl+Tab, Ctrl+Shift+Tab and Ctrl release to `dovie-v1-walk-older`, `dovie-v1-walk-newer` and `dovie-v1-walk-finish` via `chrome.commands.onCommand`. Browser Mods owns ordering, selection and timeout recovery. The ordinary Chrome commands retain their timed behavior.
 - `chords` maps keys such as `Ctrl+Alt+Shift+Meta+Y` to declared command names. Use three or four distinct modifiers in that order followed by A–Z. Reserved walk events are excluded. OS shortcuts may take precedence. There is no implicit activeTab grant.
 - `deferBackgroundRestore` omits ordinary background tabs from local startup scheduling until selected. Active tabs, pinned tabs, split views and app windows retain normal scheduling. This is a scheduling hint, not a network access control.
 
 The host accepts at most 16 KiB per message and 130 bindings. A breaking semantic change needs a new protocol version. Android must advertise only capabilities it actually implements.
+
+## Site capabilities
+
+Each list is independent. Send only granted entries. Replace the whole list on a change, including an empty list to clear it. Check for each capability separately because older builds can implement only a subset. Both operations use the same v1 success and failure responses. The browser checks live host access again when applying a rule.
+
+| Capability | Request | Effect |
+| --- | --- | --- |
+| `darkOrigins` | `{"version":1,"op":"setDarkOrigins","origins":["https://example.org"]}` | Send a dark color preference for an exact top-level HTTP or HTTPS origin with an enabled Native Dark rule. |
+| `backgroundOpeners` | `{"version":1,"op":"setBackgroundOpeners","hosts":["example.org"]}` | Keep the opener active for eligible new tabs from sites with the explicit return-focus rule. |
+
+Send at most 128 canonical origins or 100 exact hosts per request within the message size limit. Do not send paths, query strings, control labels, wildcards or browsing history. The extension owns rule matching and initial consent. The host checks both HTTP and HTTPS grants for a background opener.
+
+Dark preference affects sites that honor the color-scheme media query. Preserve forced colors, site controls and the extension's brightness checks. Test the first inline script on a light system, including a navigation away and back. Sites that paint their own light theme can still show a bright frame.
+
+An opener rule applies after Chromium permits creation of the tab. It requires a regular window, an active source, a user gesture, a retained opener and a web destination. Preserve popup blocking, existing background requests and links without openers. The ordinary Chrome extension can still restore focus if a foreground tab was created.
+
+For URL rewriting, keep existing declarative network rules for eligible top-level GET requests. Demonstrate a missing case with a request trace before adding a second native path.

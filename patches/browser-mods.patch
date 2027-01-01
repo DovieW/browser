@@ -1,9 +1,9 @@
 diff --git a/chrome/browser/extensions/dovie_mods.h b/chrome/browser/extensions/dovie_mods.h
 new file mode 100644
-index 0000000000..08b18ce935
+index 0000000000..96e074e390
 --- /dev/null
 +++ b/chrome/browser/extensions/dovie_mods.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +// Linux Browser Mods capability contract. Only the extension owns policy.
 +#ifndef CHROME_BROWSER_EXTENSIONS_DOVIE_MODS_H_
 +#define CHROME_BROWSER_EXTENSIONS_DOVIE_MODS_H_
@@ -17,6 +17,8 @@ index 0000000000..08b18ce935
 +
 +namespace dovie_mods {
 +
++inline constexpr char kOpeners[] = "dovie_background_openers_v1";
++inline constexpr char kDarkOrigins[] = "dovie_dark_origins_v1";
 +inline constexpr char kPolicy[] = "dovie_mods_v1";
 +
 +inline const extensions::Extension* Installed(Profile* profile) {
@@ -69,22 +71,174 @@ index 0000000000..08b18ce935
 +
 +}  // namespace dovie_mods
 +#endif  // CHROME_BROWSER_EXTENSIONS_DOVIE_MODS_H_
+diff --git a/content/public/browser/pending_page_preferences.h b/content/public/browser/pending_page_preferences.h
+new file mode 100644
+index 0000000000..b7de529adc
+--- /dev/null
++++ b/content/public/browser/pending_page_preferences.h
+@@ -0,0 +1,19 @@
++#ifndef CONTENT_PUBLIC_BROWSER_PENDING_PAGE_PREFERENCES_H_
++#define CONTENT_PUBLIC_BROWSER_PENDING_PAGE_PREFERENCES_H_
++
++#include "content/common/content_export.h"
++
++namespace blink::web_pref {
++struct WebPreferences;
++}
++
++namespace content {
++class RenderFrameHost;
++
++// Send preferences only to an incoming view, never to its outgoing page.
++CONTENT_EXPORT void SetPendingPagePreferences(
++    RenderFrameHost* frame,
++    const blink::web_pref::WebPreferences& prefs);
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_PENDING_PAGE_PREFERENCES_H_
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 1289aceab0..9208a3e1a6 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -476,6 +476,10 @@
+ #include "ui/webui/buildflags.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
++#if BUILDFLAG(IS_LINUX)
++#include "chrome/browser/extensions/dovie_mods.h"
++#include "content/public/browser/pending_page_preferences.h"
++#endif
+ #include "url/third_party/mozilla/url_parse.h"
+ #include "url/url_constants.h"
+ 
+@@ -4111,7 +4115,8 @@ std::tuple<blink::mojom::PreferredColorScheme,
+ GetPreferredColorScheme(const WebPreferences& web_prefs,
+                         const content::SecurityPrincipal& security_principal,
+                         WebContents* web_contents,
+-                        const Profile& profile) {
++                        Profile& profile,
++                        const GURL* incoming = nullptr) {
+   blink::mojom::PreferredColorScheme preferred_color_scheme;
+   blink::mojom::PreferredColorScheme preferred_root_scrollbar_color_scheme;
+ #if BUILDFLAG(IS_ANDROID)
+@@ -4174,6 +4179,29 @@ GetPreferredColorScheme(const WebPreferences& web_prefs,
+   }
+ #endif  // BUILDFLAG(ENABLE_GUEST_VIEW)
+ 
++#if BUILDFLAG(IS_LINUX)
++  // Express site preference without forcing inversion or overriding high
++  // contrast. Check the live host grant even for cached configuration.
++  if (web_contents && !web_prefs.in_forced_colors &&
++      !security_principal.IsWebUI()) {
++    if (const auto* extension = dovie_mods::Trusted(&profile)) {
++      const auto* prefs = extensions::ExtensionPrefs::Get(&profile);
++      const auto* origins = prefs ? prefs->ReadPrefAsList(
++                                        extension->id(), dovie_mods::kDarkOrigins)
++                                  : nullptr;
++      const GURL& current = web_contents->GetLastCommittedURL();
++      const GURL& url = incoming ? *incoming
++                                 : (current.is_empty() ? web_contents->GetVisibleURL()
++                                                       : current);
++      if (origins && !origins->empty() && url.SchemeIsHTTPOrHTTPS() &&
++          origins->contains(url::Origin::Create(url).Serialize()) &&
++          extension->permissions_data()->HasHostPermission(url)) {
++        preferred_color_scheme = blink::mojom::PreferredColorScheme::kDark;
++      }
++    }
++  }
++#endif
++
+   // To prevent a UI flicker when the CS param is enforcing dark mode, force set
+   // the blink renderer so the initial load respects the prefers-color-scheme
+   // media query.
+@@ -4192,6 +4220,37 @@ GetPreferredColorScheme(const WebPreferences& web_prefs,
+   return {preferred_color_scheme, preferred_root_scrollbar_color_scheme};
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++// The destination view can inherit cached WebPreferences from a different
++// site. Correct only its color preference before the first document script.
++class PendingSiteTheme final : public content::CommitDeferringCondition {
++ public:
++  explicit PendingSiteTheme(content::NavigationHandle& handle)
++      : CommitDeferringCondition(handle) {}
++
++  const char* TraceEventName() const override { return "PendingSiteTheme"; }
++
++  Result WillCommitNavigation(base::OnceClosure) override {
++    auto& handle = GetNavigationHandle();
++    auto* contents = handle.GetWebContents();
++    auto* frame = handle.GetRenderFrameHost();
++    if (!frame || frame->GetRenderViewHost() ==
++                      contents->GetPrimaryMainFrame()->GetRenderViewHost()) {
++      return Result::kProceed;
++    }
++    auto prefs = contents->GetOrCreateWebPreferences();
++    const auto scheme = GetPreferredColorScheme(
++        prefs, frame->GetSiteInstance()->GetSecurityPrincipal(), contents,
++        *GetProfileForWebPreferences(contents), &handle.GetURL());
++    if (prefs.preferred_color_scheme != std::get<0>(scheme)) {
++      prefs.preferred_color_scheme = std::get<0>(scheme);
++      content::SetPendingPagePreferences(frame, prefs);
++    }
++    return Result::kProceed;
++  }
++};
++#endif
++
+ std::optional<SkColor> GetRootScrollbarThemeColor(WebContents* web_contents) {
+   bool root_scrollbar_follows_browser_theme = false;
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+@@ -5832,6 +5891,24 @@ ChromeContentBrowserClient::CreateCommitDeferringConditionsForNavigation(
+     return conditions;
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (navigation_handle->IsInPrimaryMainFrame() &&
++      !navigation_handle->IsSameDocument() &&
++      !navigation_handle->IsPageActivation()) {
++    auto* contents = navigation_handle->GetWebContents();
++    auto* profile = GetProfileForWebPreferences(contents);
++    const auto* extension = dovie_mods::Trusted(profile);
++    const auto* prefs =
++        extension ? extensions::ExtensionPrefs::Get(profile) : nullptr;
++    const auto* origins = prefs ? prefs->ReadPrefAsList(
++                                      extension->id(), dovie_mods::kDarkOrigins)
++                                : nullptr;
++    if (origins && !origins->empty()) {
++      conditions.push_back(std::make_unique<PendingSiteTheme>(*navigation_handle));
++    }
++  }
++#endif
++
+ #if BUILDFLAG(SAFE_BROWSING_AVAILABLE)
+   MaybeAddCondition(
+       safe_browsing::MaybeCreateCommitDeferringCondition(*navigation_handle),
 diff --git a/chrome/browser/extensions/api/messaging/native_message_process_host.cc b/chrome/browser/extensions/api/messaging/native_message_process_host.cc
-index 14562bbd56..04185a607b 100644
+index 14562bbd56..ae3aa3a3a4 100644
 --- a/chrome/browser/extensions/api/messaging/native_message_process_host.cc
 +++ b/chrome/browser/extensions/api/messaging/native_message_process_host.cc
-@@ -26,6 +26,10 @@
+@@ -7,6 +7,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <algorithm>
+ #include <memory>
+ #include <utility>
+ 
+@@ -26,6 +27,11 @@
  #include "chrome/browser/extensions/api/messaging/native_messaging_launch_from_native.h"
  #include "chrome/browser/extensions/api/messaging/native_messaging_logging.h"
  #include "chrome/browser/extensions/api/messaging/native_process_launcher.h"
 +#if BUILDFLAG(IS_LINUX)
 +#include "base/json/json_reader.h"
++#include "url/origin.h"
 +#include "chrome/browser/extensions/dovie_mods.h"
 +#endif
  #include "chrome/browser/profiles/profile.h"
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/browser_task_traits.h"
-@@ -65,6 +69,87 @@ base::FilePath GetProfilePathIfEnabled(
+@@ -65,6 +71,127 @@ base::FilePath GetProfilePathIfEnabled(
  
  namespace extensions {
  
@@ -144,8 +298,48 @@ index 14562bbd56..04185a607b 100644
 +    if (op && input->FindInt("version") == 1) {
 +      if (*op == "capabilities" && input->size() == 2) {
 +        client_->PostMessageFromNativeHost(
-+            R"({"version":1,"capabilities":["recentTabs","chords","deferBackgroundRestore"]})");
++            R"({"version":1,"capabilities":["recentTabs","chords","deferBackgroundRestore","darkOrigins","backgroundOpeners"]})");
 +        return;
++      }
++      if (*op == "setBackgroundOpeners" && input->size() == 3) {
++        const auto* hosts = input->FindList("hosts");
++        auto* prefs = ExtensionPrefs::Get(profile_.get());
++        if (prefs && hosts && hosts->size() <= 100 &&
++            std::ranges::all_of(*hosts, [extension](const base::Value& item) {
++              if (!item.is_string() || item.GetString().size() > 253) {
++                return false;
++              }
++              const std::string& host = item.GetString();
++              const GURL url("https://" + host + "/");
++              return url.is_valid() && url.host() == host &&
++                     extension->permissions_data()->HasHostPermission(url) &&
++                     extension->permissions_data()->HasHostPermission(
++                         GURL("http://" + host + "/"));
++            })) {
++          prefs->UpdateExtensionPref(id_, dovie_mods::kOpeners,
++                                     base::Value(hosts->Clone()));
++          client_->PostMessageFromNativeHost(R"({"version":1,"ok":true})");
++          return;
++        }
++      }
++      if (*op == "setDarkOrigins" && input->size() == 3) {
++        const auto* origins = input->FindList("origins");
++        auto* prefs = ExtensionPrefs::Get(profile_.get());
++        if (prefs && origins && origins->size() <= 128 &&
++            std::ranges::all_of(*origins, [extension](const base::Value& item) {
++              if (!item.is_string() || item.GetString().size() > 512) {
++                return false;
++              }
++              const GURL url(item.GetString());
++              return url.is_valid() && url.SchemeIsHTTPOrHTTPS() &&
++                     url::Origin::Create(url).Serialize() == item.GetString() &&
++                     extension->permissions_data()->HasHostPermission(url);
++            })) {
++          prefs->UpdateExtensionPref(id_, dovie_mods::kDarkOrigins,
++                                     base::Value(origins->Clone()));
++          client_->PostMessageFromNativeHost(R"({"version":1,"ok":true})");
++          return;
++        }
 +      }
 +      if (*op == "configure" && ValidPolicy(*input, *extension)) {
 +        auto* prefs = ExtensionPrefs::Get(profile_.get());
@@ -172,7 +366,7 @@ index 14562bbd56..04185a607b 100644
  NativeMessageProcessHost::NativeMessageProcessHost(
      const ExtensionId& source_extension_id,
      const std::string& native_host_name,
-@@ -109,6 +194,17 @@ std::unique_ptr<NativeMessageHost> NativeMessageHost::Create(
+@@ -109,6 +236,17 @@ std::unique_ptr<NativeMessageHost> NativeMessageHost::Create(
      const std::string& native_host_name,
      bool allow_user_level,
      std::string* error_message) {
@@ -233,6 +427,47 @@ index 88f54cfd36..b9df9acbb2 100644
      }
  
      if (!synchronous_) {
+diff --git a/chrome/browser/ui/browser_tabstrip.cc b/chrome/browser/ui/browser_tabstrip.cc
+index 351ef28f48..34c4720a40 100644
+--- a/chrome/browser/ui/browser_tabstrip.cc
++++ b/chrome/browser/ui/browser_tabstrip.cc
+@@ -8,6 +8,9 @@
+ 
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
++#if BUILDFLAG(IS_LINUX)
++#include "chrome/browser/extensions/dovie_mods.h"
++#endif
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+@@ -112,6 +115,26 @@ content::WebContents* AddWebContents(
+   CHECK(disposition != ui::mojom::WindowOpenDisposition::kCurrentTab,
+         base::NotFatalUntil::M162);
+ 
++#if BUILDFLAG(IS_LINUX)
++  // The popup blocker has already decided. For a configured opener, avoid
++  // activating the child only to return focus immediately afterwards.
++  if (browser && browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
++      user_gesture && source_contents && new_contents && target_url.SchemeIsHTTPOrHTTPS() &&
++      disposition == ui::mojom::WindowOpenDisposition::kNewForegroundTab &&
++      source_contents == browser->GetTabStripModel()->GetActiveWebContents() &&
++      new_contents->GetOpener() == source_contents->GetPrimaryMainFrame()) {
++    auto* profile = browser->GetProfile();
++    const auto* extension = dovie_mods::Trusted(profile);
++    const auto* prefs = extension ? extensions::ExtensionPrefs::Get(profile) : nullptr;
++    const auto* hosts = prefs ? prefs->ReadPrefAsList(extension->id(), dovie_mods::kOpeners)
++                              : nullptr;
++    const GURL& source = source_contents->GetLastCommittedURL();
++    if (hosts && source.SchemeIsHTTPOrHTTPS() && hosts->contains(source.host()) &&
++        extension->permissions_data()->HasHostPermission(source)) {
++      disposition = ui::mojom::WindowOpenDisposition::kNewBackgroundTab;
++    }
++  }
++#endif
+   NavigateParams params(browser, std::move(new_contents));
+   params.source_contents = source_contents;
+   params.url = target_url;
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
 index bac0151e61..e97f2f0a68 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
@@ -396,3 +631,30 @@ index bac0151e61..e97f2f0a68 100644
  #if BUILDFLAG(IS_WIN)
    // Register for screen capture exclusion updates. This is specific to
    // Document PiP windows, which are fully-fledged BrowserViews.
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index cc09f29d95..62c7954689 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -285,8 +285,22 @@
+ #include "content/browser/ios/nfc_host.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++#include "content/public/browser/pending_page_preferences.h"
++#endif
++
+ namespace content {
+ 
++#if BUILDFLAG(IS_LINUX)
++void SetPendingPagePreferences(RenderFrameHost* frame,
++                               const blink::web_pref::WebPreferences& prefs) {
++  auto* view = static_cast<RenderViewHostImpl*>(frame->GetRenderViewHost());
++  if (auto& broadcast = view->GetAssociatedPageBroadcast()) {
++    broadcast->UpdateWebPreferences(prefs);
++  }
++}
++#endif
++
+ namespace {
+ 
+ // These values are persisted to logs. Entries should not be renumbered and
