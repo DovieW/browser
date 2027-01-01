@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$PWD/.work/test-tools/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$PWD/.work/test-tools/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset WAYLAND_DISPLAY
+export DBUS_SESSION_BUS_ADDRESS=disabled:
+exec xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" python3 tests/mods.py

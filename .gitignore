@@ -1,0 +1,10 @@
+.work/
+.local/
+.codex-attachments/
+out/
+*.apk
+*.aab
+*.keystore
+*.jks
+.env*
+__pycache__/

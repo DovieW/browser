@@ -1,0 +1,398 @@
+diff --git a/chrome/browser/extensions/dovie_mods.h b/chrome/browser/extensions/dovie_mods.h
+new file mode 100644
+index 0000000000..08b18ce935
+--- /dev/null
++++ b/chrome/browser/extensions/dovie_mods.h
+@@ -0,0 +1,65 @@
++// Linux Browser Mods capability contract. Only the extension owns policy.
++#ifndef CHROME_BROWSER_EXTENSIONS_DOVIE_MODS_H_
++#define CHROME_BROWSER_EXTENSIONS_DOVIE_MODS_H_
++
++#include "base/command_line.h"
++#include "chrome/browser/profiles/profile.h"
++#include "extensions/browser/extension_prefs.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/common/api/commands/commands_handler.h"
++#include "extensions/common/permissions/permissions_data.h"
++
++namespace dovie_mods {
++
++inline constexpr char kPolicy[] = "dovie_mods_v1";
++
++inline const extensions::Extension* Installed(Profile* profile) {
++  if (!profile || !profile->IsRegularProfile()) {
++    return nullptr;
++  }
++  auto* registry = extensions::ExtensionRegistry::Get(profile);
++  if (!registry) {
++    return nullptr;
++  }
++  const auto& enabled = registry->enabled_extensions();
++#if !defined(OFFICIAL_BUILD)
++  // Isolated test profiles can explicitly trust one unpacked fixture.
++  const auto& flags = *base::CommandLine::ForCurrentProcess();
++  const auto path = flags.GetSwitchValuePath("dovie-test-mods");
++  if (path.IsAbsolute() && flags.HasSwitch("user-data-dir")) {
++    for (const auto& extension : enabled) {
++      if (extension->path() == path &&
++          extensions::Manifest::IsUnpackedLocation(extension->location())) {
++        return extension.get();
++      }
++    }
++    return nullptr;
++  }
++#endif
++  const auto* extension = enabled.GetByID("ahocokogjkjpkdjaobcjjdnmmlhpcapn");
++  return extension && extension->from_webstore() &&
++                 !extensions::Manifest::IsUnpackedLocation(extension->location())
++             ? extension
++             : nullptr;
++}
++
++inline const extensions::Extension* Trusted(Profile* profile) {
++  const auto* extension = Installed(profile);
++  if (!extension || !extension->permissions_data()->HasAPIPermission(
++                        extensions::mojom::APIPermissionID::kNativeMessaging)) {
++    return nullptr;
++  }
++  return extension;
++}
++
++inline const base::DictValue* Policy(Profile* profile,
++                                     const extensions::Extension* extension) {
++  if (!extension) {
++    return nullptr;
++  }
++  auto* prefs = extensions::ExtensionPrefs::Get(profile);
++  return prefs ? prefs->ReadPrefAsDict(extension->id(), kPolicy) : nullptr;
++}
++
++}  // namespace dovie_mods
++#endif  // CHROME_BROWSER_EXTENSIONS_DOVIE_MODS_H_
+diff --git a/chrome/browser/extensions/api/messaging/native_message_process_host.cc b/chrome/browser/extensions/api/messaging/native_message_process_host.cc
+index 14562bbd56..04185a607b 100644
+--- a/chrome/browser/extensions/api/messaging/native_message_process_host.cc
++++ b/chrome/browser/extensions/api/messaging/native_message_process_host.cc
+@@ -26,6 +26,10 @@
+ #include "chrome/browser/extensions/api/messaging/native_messaging_launch_from_native.h"
+ #include "chrome/browser/extensions/api/messaging/native_messaging_logging.h"
+ #include "chrome/browser/extensions/api/messaging/native_process_launcher.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/json/json_reader.h"
++#include "chrome/browser/extensions/dovie_mods.h"
++#endif
+ #include "chrome/browser/profiles/profile.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_task_traits.h"
+@@ -65,6 +69,87 @@ base::FilePath GetProfilePathIfEnabled(
+ 
+ namespace extensions {
+ 
++#if BUILDFLAG(IS_LINUX)
++namespace {
++
++bool ValidPolicy(const base::DictValue& input, const Extension& extension) {
++  const auto* chords = input.FindDict("chords");
++  if (input.size() != 5 || !input.FindBool("recentTabs").has_value() ||
++      !input.FindBool("deferBackgroundRestore").has_value() || !chords ||
++      chords->size() > 130) {
++    return false;
++  }
++  const auto* commands = CommandsInfo::GetNamedCommands(&extension);
++  if (input.FindBool("recentTabs").value() &&
++      (!commands || !commands->contains("dovie-v1-walk-older") ||
++       !commands->contains("dovie-v1-walk-newer") ||
++       !commands->contains("dovie-v1-walk-finish"))) {
++    return false;
++  }
++  for (auto [key, value] : *chords) {
++    const auto* name = value.GetIfString();
++    if (!commands || !name || name->starts_with("dovie-v1-") ||
++        !commands->contains(*name) || key.empty() || key.back() < 'A' ||
++        key.back() > 'Z') {
++      return false;
++    }
++    const auto prefix = key.substr(0, key.size() - 1);
++    if (prefix != "Ctrl+Alt+Shift+" && prefix != "Ctrl+Alt+Meta+" &&
++        prefix != "Ctrl+Shift+Meta+" && prefix != "Alt+Shift+Meta+" &&
++        prefix != "Ctrl+Alt+Shift+Meta+") {
++      return false;
++    }
++  }
++  return true;
++}
++
++class DovieModsHost final : public NativeMessageHost {
++ public:
++  DovieModsHost(Profile* profile, const ExtensionId& id)
++      : profile_(profile->GetWeakPtr()), id_(id) {}
++
++  void Start(Client* client) override { client_ = client; }
++
++  scoped_refptr<base::SingleThreadTaskRunner> task_runner() const override {
++    return content::GetUIThreadTaskRunner({});
++  }
++
++  void OnMessage(const std::string& message) override {
++    const auto* extension = dovie_mods::Trusted(profile_.get());
++    if (!extension || extension->id() != id_ || message.size() > 16384) {
++      client_->CloseChannel(kForbiddenError);
++      return;
++    }
++    auto input = base::JSONReader::ReadDict(message, base::JSON_PARSE_RFC, 4);
++    const auto* op = input ? input->FindString("op") : nullptr;
++    if (op && input->FindInt("version") == 1) {
++      if (*op == "capabilities" && input->size() == 2) {
++        client_->PostMessageFromNativeHost(
++            R"({"version":1,"capabilities":["recentTabs","chords","deferBackgroundRestore"]})");
++        return;
++      }
++      if (*op == "configure" && ValidPolicy(*input, *extension)) {
++        auto* prefs = ExtensionPrefs::Get(profile_.get());
++        if (prefs) {
++          prefs->UpdateExtensionPref(id_, dovie_mods::kPolicy,
++                                     base::Value(std::move(*input)));
++          client_->PostMessageFromNativeHost(R"({"version":1,"ok":true})");
++          return;
++        }
++      }
++    }
++    client_->PostMessageFromNativeHost(R"({"version":1,"ok":false})");
++  }
++
++ private:
++  base::WeakPtr<Profile> profile_;
++  ExtensionId id_;
++  raw_ptr<Client> client_ = nullptr;
++};
++
++}  // namespace
++#endif
++
+ NativeMessageProcessHost::NativeMessageProcessHost(
+     const ExtensionId& source_extension_id,
+     const std::string& native_host_name,
+@@ -109,6 +194,17 @@ std::unique_ptr<NativeMessageHost> NativeMessageHost::Create(
+     const std::string& native_host_name,
+     bool allow_user_level,
+     std::string* error_message) {
++#if BUILDFLAG(IS_LINUX)
++  if (native_host_name == "com.doview.browser") {
++    auto* profile = Profile::FromBrowserContext(browser_context);
++    const auto* extension = dovie_mods::Trusted(profile);
++    if (!extension || extension->id() != source_extension_id) {
++      *error_message = kForbiddenError;
++      return nullptr;
++    }
++    return std::make_unique<DovieModsHost>(profile, source_extension_id);
++  }
++#endif
+   return NativeMessageProcessHost::CreateWithLauncher(
+       source_extension_id, native_host_name,
+       NativeProcessLauncher::CreateDefault(
+diff --git a/chrome/browser/sessions/session_restore.cc b/chrome/browser/sessions/session_restore.cc
+index 88f54cfd36..b9df9acbb2 100644
+--- a/chrome/browser/sessions/session_restore.cc
++++ b/chrome/browser/sessions/session_restore.cc
+@@ -18,6 +18,9 @@
+ 
+ #include "base/check.h"
+ #include "base/command_line.h"
++#if BUILDFLAG(IS_LINUX)
++#include "chrome/browser/extensions/dovie_mods.h"
++#endif
+ #include "base/containers/flat_map.h"
+ #include "base/debug/alias.h"
+ #include "base/feature_list.h"
+@@ -608,7 +611,27 @@ class SessionRestoreImpl : public BrowserCollectionObserver {
+       // Sort the tabs in the order they should be restored, and start loading
+       // them.
+       std::stable_sort(restored_tabs.begin(), restored_tabs.end());
+-      SessionRestoreDelegate::RestoreTabs(restored_tabs, restore_started_);
++#if BUILDFLAG(IS_LINUX)
++      const auto* policy =
++          dovie_mods::Policy(profile_, dovie_mods::Trusted(profile_));
++      if (policy && !is_foreign_session_restore_ &&
++          policy->FindBool("deferBackgroundRestore").value_or(false)) {
++        auto scheduled = restored_tabs;
++        std::erase_if(scheduled, [](const RestoredTab& tab) {
++          if (tab.is_active() || tab.is_pinned() || tab.split()) {
++            return false;
++          }
++          auto* window = GlobalBrowserCollection::GetInstance()
++                             ->FindBrowserWithTab(tab.contents());
++          return window && window->GetType() ==
++                               BrowserWindowInterface::Type::TYPE_NORMAL;
++        });
++        SessionRestoreDelegate::RestoreTabs(scheduled, restore_started_);
++      } else
++#endif
++      {
++        SessionRestoreDelegate::RestoreTabs(restored_tabs, restore_started_);
++      }
+     }
+ 
+     if (!synchronous_) {
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index bac0151e61..e97f2f0a68 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -310,6 +310,15 @@
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/drop_data.h"
++#if BUILDFLAG(IS_LINUX)
++#include "chrome/browser/extensions/dovie_mods.h"
++#include "base/supports_user_data.h"
++#include "ui/aura/window.h"
++#include "ui/aura/window_observer.h"
++#include "extensions/browser/event_router.h"
++#include "extensions/browser/extension_registry.h"
++#include "extensions/common/api/commands/commands_handler.h"
++#endif
+ #include "extensions/common/command.h"
+ #include "media/capture/capture_switches.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -431,6 +440,129 @@ using web_modal::WebContentsModalDialogHost;
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_LINUX)
++// Window changes during a walk must not lose the release event.
++struct DovieWalk : base::SupportsUserData::Data {};
++constexpr char kDovieWalk[] = "dovie-v1-walk";
++
++bool HandleDovieCommand(Profile* profile,
++                        const ui::Accelerator& key,
++                        bool released) {
++  if (released) {
++    if (!profile->GetUserData(kDovieWalk)) {
++      return false;
++    }
++    profile->RemoveUserData(kDovieWalk);
++  }
++  if (!released && !(key.key_code() == ui::VKEY_TAB && key.IsCtrlDown()) &&
++      key.IsCtrlDown() + key.IsAltDown() + key.IsShiftDown() +
++              key.IsCmdDown() < 3) {
++    return false;
++  }
++  const auto* extension = dovie_mods::Trusted(profile);
++  const auto* policy = dovie_mods::Policy(profile, extension);
++  if (!policy) {
++    return false;
++  }
++  const auto& id = extension->id();
++  const bool walk = policy->FindBool("recentTabs").value_or(false);
++  std::string command;
++  if (released) {
++    if (!walk) {
++      return false;
++    }
++    command = "dovie-v1-walk-finish";
++  } else if (walk && key.key_code() == ui::VKEY_TAB && key.IsCtrlDown() &&
++             !key.IsAltDown() && !key.IsCmdDown()) {
++    command = key.IsShiftDown() ? "dovie-v1-walk-newer" : "dovie-v1-walk-older";
++  } else if (key.key_code() >= ui::VKEY_A && key.key_code() <= ui::VKEY_Z &&
++             key.IsCtrlDown() + key.IsAltDown() + key.IsShiftDown() +
++                     key.IsCmdDown() >= 3 &&
++             policy->FindDict("chords")) {
++    std::string prefix;
++    if (key.IsCtrlDown()) prefix += "Ctrl+";
++    if (key.IsAltDown()) prefix += "Alt+";
++    if (key.IsShiftDown()) prefix += "Shift+";
++    if (key.IsCmdDown()) prefix += "Meta+";
++    prefix += static_cast<char>(key.key_code());
++    const auto* binding = policy->FindDict("chords")->FindString(prefix);
++    if (!binding) {
++      return false;
++    }
++    command = *binding;
++    if (command.empty() || command.starts_with("dovie-v1-")) {
++      return false;
++    }
++  } else {
++    return false;
++  }
++
++  auto* router = extensions::EventRouter::Get(profile);
++  const auto* commands = extensions::CommandsInfo::GetNamedCommands(extension);
++  if (!commands || !commands->contains(command) || !router ||
++      !router->ExtensionHasEventListener(id, "commands.onCommand")) {
++    return false;
++  }
++  if (command.starts_with("dovie-v1-") && !released) {
++    if (!commands->contains("dovie-v1-walk-older") ||
++        !commands->contains("dovie-v1-walk-newer") ||
++        !commands->contains("dovie-v1-walk-finish")) {
++      return false;
++    }
++    profile->SetUserData(kDovieWalk, std::make_unique<DovieWalk>());
++  }
++
++  // No activeTab grant, user gesture, URL or raw keyboard stream.
++  auto args = base::MakeRefCounted<extensions::EventArgs>();
++  args->data.Append(command);
++  router->DispatchEventToExtension(
++      id, std::make_unique<extensions::Event>(
++              extensions::events::COMMANDS_ON_COMMAND, "commands.onCommand",
++              std::move(args), profile));
++  return !released;
++}
++
++// Renderer prehandling misses modifier releases. Observe the window before
++// dispatch so the same handling covers web content and browser controls.
++class DovieKeyHandler final : public ui::EventHandler,
++                              public aura::WindowObserver {
++ public:
++  DovieKeyHandler(views::Widget* widget, Profile* profile)
++      : profile_(profile->GetWeakPtr()), widget_(widget->GetWeakPtr()) {
++    auto* window = widget->GetNativeWindow();
++    window->AddObserver(this);
++    window->AddPreTargetHandler(this);
++  }
++
++  void OnWindowDestroying(aura::Window* window) override {
++    window->RemovePreTargetHandler(this);
++    window->RemoveObserver(this);
++    delete this;
++  }
++
++  void OnKeyEvent(ui::KeyEvent* event) override {
++    if (!profile_ || event->IsAltGrDown() || event->handled() ||
++        !widget_ || !widget_->GetFocusManager() ||
++        widget_->GetFocusManager()->shortcut_handling_suspended()) {
++      return;
++    }
++    const bool released = event->type() == ui::EventType::kKeyReleased;
++    if (released && event->key_code() != ui::VKEY_CONTROL &&
++        event->key_code() != ui::VKEY_LCONTROL &&
++        event->key_code() != ui::VKEY_RCONTROL) {
++      return;
++    }
++    if (HandleDovieCommand(profile_.get(), ui::Accelerator(*event), released)) {
++      event->StopPropagation();
++    }
++  }
++
++ private:
++  base::WeakPtr<Profile> profile_;
++  base::WeakPtr<views::Widget> widget_;
++};
++#endif
++
+ // The visible height of the shadow above the tabs. Clicks in this area are
+ // treated as clicks to the frame, rather than clicks to the tab.
+ const int kTabShadowSize = 2;
+@@ -5086,6 +5218,12 @@ void BrowserView::AddedToWidget() {
+ 
+   views::ClientView::AddedToWidget();
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (GetIsNormalType() && GetProfile()->IsRegularProfile()) {
++    new DovieKeyHandler(GetWidget(), GetProfile());
++  }
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+   // Register for screen capture exclusion updates. This is specific to
+   // Document PiP windows, which are fully-fledged BrowserViews.

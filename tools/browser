@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/upstream.env"
+work="$root/.work"
+checkout="$work/checkout"
+source_dir="$checkout/src"
+export PATH="$work/depot_tools:/usr/bin:/bin:$PATH"
+export DEPOT_TOOLS_UPDATE=0 DEPOT_TOOLS_METRICS=0
+mkdir -p "$work/logs" "$checkout"
+
+if [[ ${1:-} != --inside-scope ]]; then
+  exec systemd-run --quiet --user --scope -p CPUQuota=1200% -p CPUWeight=20 \
+    -p MemoryHigh=20G -p MemoryMax=24G -p MemorySwapMax=1G \
+    nice -n 12 ionice -c 2 -n 7 "$root/tools/browser" --inside-scope "$@"
+fi
+shift
+if (( $# > 1 )) && [[ $# != 2 || $1 != android-emulator || $2 != --quick ]]; then
+  echo "Only android-emulator accepts --quick." >&2
+  exit 2
+fi
+exec 9>"$work/build.lock"
+flock -n 9 || { echo "Another browser build is active." >&2; exit 1; }
+check_pin() {
+  if [[ $(git -C "$1" rev-parse HEAD) != "$2" ]]; then
+    echo "Unexpected revision in $1. Inspect before continuing." >&2
+    exit 1
+  fi
+}
+measure() {
+  local log cg
+  log="$work/logs/$1-$(date -u +%Y%m%dT%H%M%SZ)"
+  shift
+  cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+  echo "Log $log.log"
+  local result=0
+  /usr/bin/time -f 'wall_seconds=%e\nuser_seconds=%U\nsystem_seconds=%S\nexit=%x' \
+    -o "$log.stats" "$@" > "$log.log" 2>&1 || result=$?
+  if [[ -r "$cg/memory.peak" ]]; then
+    echo "scope_peak_bytes=$(cat "$cg/memory.peak")" >> "$log.stats"
+  fi
+  cat "$log.stats"
+  tail -c 1600 "$log.log"
+  return "$result"
+}
+case "${1:-}" in
+  sync)
+    if [[ ! -d $work/depot_tools/.git ]]; then
+      git init "$work/depot_tools"
+      git -C "$work/depot_tools" remote add origin https://chromium.googlesource.com/chromium/tools/depot_tools.git
+      git -C "$work/depot_tools" fetch --depth=1 origin "$DEPOT_REV"
+      git -C "$work/depot_tools" checkout --detach FETCH_HEAD
+    fi
+    check_pin "$work/depot_tools" "$DEPOT_REV"
+    "$work/depot_tools/ensure_bootstrap"
+    cd "$checkout"
+    url=https://chromium.googlesource.com/chromium/src.git
+    if [[ ! -d src/.git ]]; then
+      git clone --depth 1 --branch "$CHROMIUM_TAG" --single-branch --no-tags "$url" src
+    fi
+    check_pin src "$CHROMIUM_REV"
+    git -C src remote set-url --push origin DISABLED
+    if ! git -C src symbolic-ref -q HEAD >/dev/null; then
+      git -C src switch -c dovie/browser
+    fi
+    if [[ ! -e .gclient ]]; then
+      printf "solutions = [{'name': 'src', 'url': '%s', 'managed': False, 'custom_deps': {}, 'custom_vars': {}}]\ntarget_os = ['android']\n" "$url" > .gclient
+    fi
+    measure sync gclient sync --no-history --jobs=6 --nohooks
+    measure hooks gclient runhooks
+    ;;
+  patch)
+    check_pin "$source_dir" "$CHROMIUM_REV"
+    patch="$root/patches/browser-mods.patch"
+    if git -C "$source_dir" apply -R --check "$patch" 2>/dev/null; then
+      echo "Browser Mods patch already applied."
+    else
+      git -C "$source_dir" apply --check "$patch"
+      git -C "$source_dir" apply "$patch"
+    fi
+    ;;
+  linux|android|android-emulator)
+    check_pin "$work/depot_tools" "$DEPOT_REV"
+    check_pin "$source_dir" "$CHROMIUM_REV"
+    cd "$source_dir"
+    args='is_debug=false symbol_level=0 use_remoteexec=false'
+    if [[ $1 == linux ]]; then
+      args+=' is_component_build=true'
+      target=chrome
+    else
+      cpu=arm64
+      if [[ $1 == android-emulator ]]; then cpu=x64; fi
+      args+=" target_os=\"android\" target_cpu=\"$cpu\""
+      if [[ ${2:-} == --quick ]]; then
+        echo "Quick iteration only. Run again without --quick for optimization and static checks."
+        args+=' is_java_debug=true android_static_analysis="off"'
+      fi
+      target=chrome_public_apk
+    fi
+    out=out/$1
+    if [[ ! -f "$out/build.ninja" || $(cat "$out/.browser-args" 2>/dev/null) != "$args" ]]; then
+      gn gen "$out" --args="$args" --fail-on-unused-args
+      echo "$args" > "$out/.browser-args"
+    fi
+    measure "$1" autoninja -C "$out" -j 10 "$target"
+    ;;
+  *) echo "Usage: tools/browser sync|patch|linux|android|android-emulator [--quick]" >&2; exit 2 ;;
+esac

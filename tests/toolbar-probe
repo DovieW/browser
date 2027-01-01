@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Apply or reverse one temporary toolbar change in the local development tree."""
+import argparse
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / ".work/checkout/src"
+CHANGES = {
+    "linux": (
+        "chrome/browser/ui/views/toolbar/reload_button.cc",
+        '  SetTooltipText(l10n_util::GetStringUTF16(\n      visible_mode_ == Mode::kReload ? reload_tooltip : IDS_TOOLTIP_STOP));',
+        '  SetTooltipText(u"Browser test: " + l10n_util::GetStringUTF16(\n      visible_mode_ == Mode::kReload ? reload_tooltip : IDS_TOOLTIP_STOP));',
+    ),
+    "webui": (
+        "chrome/browser/resources/webui_toolbar/reload_button.ts",
+        '    this.tooltip = this.adjustTooltipForHelpBubble(loadTimeData.getString(',
+        '    this.tooltip = "Browser test: " + this.adjustTooltipForHelpBubble(loadTimeData.getString(',
+    ),
+    "android": (
+        "chrome/browser/ui/android/actions/java/src/org/chromium/chrome/browser/ui/actions/ActionUtils.java",
+        '                R.string.accessibility_toolbar_btn_home,',
+        '                R.string.options_homepage_edit_title,',
+    ),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=CHANGES)
+    parser.add_argument("action", choices=["check", "apply", "reverse"])
+    args = parser.parse_args()
+    name, before, after = CHANGES[args.platform]
+    path = SRC / name
+    original = subprocess.check_output(["git", "show", "HEAD:" + name], cwd=SRC)
+    if original.count(before.encode()) != 1:
+        raise SystemExit("Review the probe against this Chromium revision.")
+    changed = original.replace(before.encode(), after.encode())
+    expected, result = (changed, original) if args.action == "reverse" else (original, changed)
+    if path.is_symlink() or path.read_bytes() != expected:
+        raise SystemExit("Unexpected local content. No files changed.")
+    if args.action != "check":
+        path.write_bytes(result)
+    print(args.action, name)
+
+
+if __name__ == "__main__":
+    main()

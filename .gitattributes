@@ -1,0 +1,2 @@
+# Unified diffs use a space to mark blank context lines.
+patches/*.patch whitespace=-blank-at-eol

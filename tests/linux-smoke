@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Verify JavaScript in the actual browser and capture its toolbar on an isolated display.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+export PATH="$root/.work/test-tools/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$root/.work/test-tools/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Xvfb keeps native UI interaction separate from the current user's display.
+exec xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" bash -s -- "$@" <<'ISOLATED'
+set -euo pipefail
+root=$PWD
+unset WAYLAND_DISPLAY
+export DBUS_SESSION_BUS_ADDRESS=disabled:
+args=()
+case "${1:-webui}" in
+  native) args+=("--disable-features=WebUIToolbar,WebUIReloadButton") ;;
+  webui) args+=("--enable-features=InitialWebUI,WebUIReloadButton") ;;
+  stock) ;;
+  *) echo "Expected stock, native or webui" >&2; exit 2 ;;
+esac
+profile=$(mktemp -d "$root/.work/tmp-profile-XXXXXXXX")
+log="$root/.work/logs/toolbar-${1:-webui}-$(date -u +%Y%m%dT%H%M%SZ)"
+cat > "$profile/test.html" <<'HTML'
+<title>Waiting</title><h1 id="check"></h1>
+<script>document.title = document.getElementById("check").textContent = "Browser arithmetic " + (6 * 7)</script>
+HTML
+.work/checkout/src/out/linux/chrome --user-data-dir="$profile" --ozone-platform=x11 \
+  --disable-background-networking --disable-sync --no-first-run --no-default-browser-check \
+  --password-store=basic --disable-component-update --window-position=0,0 --window-size=1140,740 \
+  "${args[@]}" "file://$profile/test.html" >"$log.txt" 2>&1 &
+pid=$!
+cleanup() {
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" || true
+  sleep 2
+  rm -rf -- "$profile"
+}
+trap cleanup EXIT
+window=$(timeout 20 xdotool search --onlyvisible --sync --name 'Browser arithmetic 42' | head -1)
+xdotool getwindowname "$window"
+sleep 1
+xdotool mousemove 94 63
+sleep 1.4
+import -window root "$log.png"
+echo "Review reload tooltip in $log.png"
+xdotool windowfocus "$window" key ctrl+q
+sleep 1
+ISOLATED
